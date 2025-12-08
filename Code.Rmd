@@ -1,0 +1,928 @@
+---
+title: "Code"
+author: "Cris"
+date: "2025-12-04"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Step 1: Load necessary packages
+```{r warning=FALSE, include=FALSE,attr.message=F}
+rm(list=ls(all=TRUE))
+library(tidyverse)    # To manipulate data
+library(zoo)          # Ordered observations which includes irregular time series
+library(scales)       # To manipulate dates
+library(gridExtra)    # Miscellaneous Functions for "Grid" Graphics
+
+library(glmmTMB)      # Fit a generalized linear mixed model (GLMM) 
+library(randomForest) # Regression with Random Forest
+library(caret)        # knn model 
+
+# Rt stimation
+library(EpiEstim)
+library(ern)
+# Define
+`%notin%` <- Negate(`%in%`)
+```
+
+# Step 2: Load source files for general functions utilized in this script
+```{r, include = FALSE}
+source("aux_functions.R", local = knitr::knit_global()) # General Functions
+```
+
+
+# Step 3: Read data: wastewater data and clinical cases
+```{r}
+# Period of study
+start_date_ana = "2023-03-01" # Defined starting day of study
+last_day_tpr   = "2023-12-17" # Last update for COVID-19 cases dataset 
+
+# Read the data
+data_all = read.csv("output/data_ww_cases.csv")
+data_all = data_all %>% filter(Date >= start_date_ana)
+# Order county by population size
+data_all$County <- reorder(data_all$County, -data_all$population)
+
+# All counties monitoring wastewater
+all_counties = data_all %>% distinct(County) %>% pull()
+```
+
+# Step 2: Vizualitation
+Plot cases/TPR vs WW data, Figure 2/A2 in the paper.
+
+```{r message=FALSE, warning=FALSE}
+plot_data = function(data, name){
+  # Define quantile threshold
+  q_a <- 0.9#585
+  # Define constants for visualization
+  fontsize = 12
+  
+  # Compute factors efficiently
+  data_plot <- data %>%
+    group_by(County) %>%
+    summarize(
+      factorTPR = quantile(Test_10k, na.rm = TRUE, q_a) / quantile(PR_av7, na.rm = TRUE, q_a),
+      factor10k = quantile(Test_10k, na.rm = TRUE, q_a) / quantile(Cases_10k_av7, na.rm = TRUE, q_a)
+    ) %>%
+    left_join(data, by = "County") %>%
+    filter(Date <= last_day_tpr)
+
+  # Create ggplot
+  p_all <- ggplot(data_plot, aes(x = as.Date(Date)))
+  if(name == "TPR"){
+    scaleFactor = max(data_plot$ylag, na.rm = TRUE) / max(data_plot$pos_rate, na.rm = TRUE)
+    nhk <- 0.27
+    p_all = p_all +
+      geom_bar(aes(y = Test_10k/factorTPR, fill = "Total tests"),stat = "identity", alpha = 0.8)+
+      geom_point(aes(y = pos_rate, colour = "Observed TPR"),size=0.5) +
+      geom_line(aes(y=ylag/ scaleFactor,colour = "Wastewater signal"))
+  }else{
+    scaleFactor = max(data_plot$ylag, na.rm = TRUE) / max(data_plot$Cases_10k, na.rm = TRUE)
+    nhk <- 1.55
+    p_all = p_all +
+      geom_bar(aes(y = Test_10k/factor10k, fill = "Total tests"), 
+               stat = "identity", alpha = 0.8)+
+      geom_point(aes(y = Cases_10k,  colour = "Observed case rates"), size=0.5) +
+      geom_line(aes(y = ylag / scaleFactor, colour = "Wastewater signal"))
+    
+  }
+    p_all = p_all +
+    scale_y_continuous(
+      expand = c(0, 0), n.breaks = 4, limits = c(0, nhk),
+      name = name,
+      sec.axis = sec_axis(~ . *scaleFactor, name = "SARS-CoV-2/PMMoV")# Rescale for readability
+    ) +
+    facet_wrap(. ~ County, ncol = 4) +
+    labs(x = "")
+  # Apply additional formatting functions
+  p_all <- ggplot_details(p_all, fontsize-2)+
+    scale_x_date(expan = expansion(mult = 0, add = 0),  breaks = "2 months",labels = date_format("%b %d"))#%d%y
+  
+  p_all <- second_axis(p_all, fontsize) + # Clean and professional look
+      theme(
+      legend.position = "top",
+      text = element_text(size = fontsize),
+      axis.text.x = element_text(size=fontsize-2, angle = 25, hjust = 0.5,vjust=0),
+    )
+  
+  # Manual colors scale_colour_manual
+  p_all = p_all + scale_color_manual(name = "", values = c("Wastewater signal" = "blue", "Observed case rates" = "black", "Observed TPR" = "black")) +
+   scale_fill_manual(name = "", values = c("Total tests" = "lightblue"))
+    
+  # Save the plot
+  
+  filesave = "figs/all_counties.jpeg"
+  filesave_tpr = "figs/all_counties_tpr.jpeg"
+  if(name == "TPR") filesave = filesave_tpr
+  ggsave(filesave, plot = p_all, width = 10, height = 12)
+}
+
+# Figure 2
+plot_data(data= data_all, name= "Cases per 10K")
+# Figure A2
+plot_data(data= data_all, name= "TPR")
+```
+
+
+# Step 3: Split the data in Traing and testing
+```{r message=FALSE, warning=FALSE}
+# %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+# Train the model until training_day
+# %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+# Prediction ndays in the future
+ndays = 35           # 7 weeks
+ndays_plot = 5*ndays # Number of day to plot = 25 weeks
+training_day =  format(as.Date(last_day_tpr) - ndays, "%Y-%m-%d")
+
+# Filter the data until the last update for COVID-19 cases (last_day_tpr)  
+data_fit = data_all %>%
+  filter( Date <= last_day_tpr) %>% 
+  mutate(Dataset = ifelse(Date <= training_day, "Training","Testing"),
+         # Total number of tests performed per 10,000 population
+         weights = Test_10k/max(Test_10k,na.rm=T) # For dispersion model
+         )
+
+# We predict cases with different level of testing
+# These levels correspond to the 5th (red), 50th (orange), and 95th (green) percentiles of daily tests conducted during the study period.
+q_test = c(.05, .5 , .95)
+k = 10000 # to compute case and testing rates (per 10,000 population)
+
+data_fit = data_fit %>% 
+  group_by(County) %>%
+  mutate( 
+    Test = na.approx(total_tests, na.rm = FALSE),
+    Test3 =  quantile(tail(na.omit(total_tests),ndays_plot),na.rm=T,q_test[1]),
+    Test4 =  quantile(tail(na.omit(total_tests),ndays_plot),na.rm=T,q_test[2]),
+    Test5 =  quantile(tail(na.omit(total_tests),ndays_plot),na.rm=T,q_test[3])
+    ) %>% 
+  ungroup()
+
+# Model
+data_fit$times = as.factor(data_fit$ID_time)
+data_fit$group = as.factor(data_fit$County)
+
+# %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+# Train the model until training_day
+# %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+data_training = data_fit %>% filter(Date<= training_day)
+```
+
+
+# Step 4: Fit the Beta-Binomial model
+
+Additive Spatially and Temporally-Dependent Random Effects
+
+We implemented three versions of a Beta–Binomial model to predict the number of COVID-19 cases in 20 counties across California.
+
+Model 1 (M1):
+Includes a County random effect and single fixed slope parameter (beta1) shared across all counties.
+
+Model 2 (M2):
+Extends M1 by adding a temporal random effect to capture time-dependent variations, modeled using a first-order autoregressive process (AR(1)).
+
+Model 3 (M3):
+Extends M2 by allowing the slope parameter to vary by county, treating it as a county-level random effect.
+
+All random effects are assumed to be mutually independent.
+
+```{r}
+# Model to evaluate
+# Model 1: County random effect (only intecept)
+formula.1 <- cbind(positive_tests,Test-positive_tests) ~ log_NPMMoV + (1 | group)
+# Model 2: M1 + temporal random effect, AR(1)
+formula.2 <- cbind(positive_tests,Test-positive_tests) ~  log_NPMMoV+ (1 | group) +  ar1(times + 0 | group) 
+# Model 3: M2 + slope to vary by county, treating it as a random effect.
+formula.3 <- update(formula.2, ~ . + (0+ log_NPMMoV| group))
+
+# Function to fit the data
+fit_model_bin <- function(formula, data) {
+  print("Listo")
+  glmmTMB(formula, data = data,
+          family= betabinomial(link = "logit"),
+          dispformula = ~ 0+group+log_NPMMoV+weights # Dispersion model
+  )
+}
+
+# Store formulas in a list
+formulas <- list(formula.1, formula.2, formula.3)
+
+# Fit models efficiently using lapply
+models <- lapply(formulas, fit_model_bin, data = data_training)
+
+# Load the object
+#load("models/models.RData")
+# Assign names for better tracking
+names(models) <- paste0("M", seq_along(models))
+
+# Save the object to a file
+#save(models, file = "models/models.RData")
+
+```
+
+## Model Comparison
+After fitting the three Beta–Binomial models (M1–M3), we compare their performance using standard information criteria. Specifically, we extract the Akaike Information Criterion (AIC) and the Bayesian Information Criterion (BIC) for each model.
+
+Purpose:
+Model comparison metrics help assess the trade-off between model fit and complexity. They allow us to determine which model provides the most parsimonious explanation of the data.
+
+Metrics:
+- AIC: Rewards goodness of fit but penalizes model complexity.
+- BIC: Applies a stronger penalty for complexity, favoring more parsimonious models as sample size increases.
+
+Interpretation:
+- Lower AIC and BIC values indicate a better model, relative to competing models.
+
+Summary: The extracted AIC, BIC, and log-likelihood values allow us to determine which model (M1, M2, or M3) best explains the observed variability in COVID-19 cases across counties while balancing complexity and predictive performance.
+
+```{r}
+model_comparison <- data.frame(
+  Mod = names(models),
+  AIC = round(sapply(models, AIC),0),
+  BIC = round( sapply(models, BIC))#,
+  #logLik = sapply(models, logLik)
+)
+
+tab_aic = anova(models[[1]],models[[2]],models[[3]],test = "Chisq")
+tab_aic
+# Anova(modi) 
+# suma = summary(models[[2]])
+# suma$ngrps
+```
+
+## Model comparison: Random forest (RF)
+For comparison with the proposed Beta-Binomial hierarchical model, we additionally implemented random forest (RF) and k-nearest neighbors (k-NN). 
+
+```{r}
+############################################################
+# Random Forest Model: Cross-Validation Setup and Tuning Grid
+#
+# Description:
+#   This section configures the cross-validation procedure and 
+#   hyperparameter search grid used to tune the Random Forest model.
+#   The 'caret' package is used to manage resampling and model training.
+#
+# Cross-Validation:
+#   - We use 5-fold cross-validation.
+#   - The training dataset is split into 5 equal parts; in each 
+#     iteration, 4 folds are used for training and the remaining 
+#     fold for validation.
+#   - This approach helps evaluate model performance while reducing 
+#     overfitting and improving generalization.
+#
+# Tuning Grid:
+#   The hyperparameter grid explores combinations of:
+#       mtry      : Number of predictors randomly sampled at each split.
+#       nodesize  : Minimum number of observations in the terminal nodes.
+#       maxnodes  : Maximum number of terminal nodes trees in the forest can have.
+
+rf_custom <- list(
+  type = "Regression",
+  library = "randomForest",
+  loop = NULL,
+  parameters = data.frame(
+    parameter = c("mtry", "nodesize", "maxnodes"),
+    class = rep("numeric", 3),
+    label = c("mtry", "nodesize", "maxnodes")
+  ),
+  grid = function(x, y, len = NULL, search = "grid") {},
+  fit = function(x, y, wts, param, lev, last, classProbs, ...) {
+    randomForest(
+      x = x, y = y,
+      mtry = param$mtry,
+      nodesize = param$nodesize,
+      maxnodes = param$maxnodes,
+      ...
+    )
+  },
+  predict = function(modelFit, newdata, submodels = NULL) {
+    predict(modelFit, newdata)
+  },
+  prob = NULL
+)
+#data_fit2 = data_fit
+# Ensure your training data has no missing values in relevant columns
+data_training_tun <- data_training %>%
+  filter(!is.na(pos_rate), !is.na(log_NPMMoV))
+  
+# Define 5-fold cross-validation
+cv_control <- trainControl(method = "cv", number = 5)
+# Define tuning grid for random forest
+rf_grid <- expand.grid(
+  mtry = c(1),
+  nodesize = c(1, 5, 10),
+  maxnodes = c(10, 20, 30)
+)
+
+# Run and store the models. Separated model per county
+county_models <- data_training_tun %>%
+  group_by(County) %>%
+  nest() %>%
+  mutate(
+    # Random forest
+    rf_model = map(data, ~ train(
+      pos_rate ~ log_NPMMoV,
+      data = .x,
+      method = rf_custom,
+      trControl = cv_control,
+      tuneGrid = rf_grid
+    )),
+    # Knn
+    knn_model = map(data, ~ train(
+      pos_rate ~ log_NPMMoV,
+      data = .x,
+      method = "knn",
+      trControl = cv_control,
+      tuneGrid = expand.grid(k = 5:20)
+    )),
+    
+    best_k = map_dbl(knn_model, ~ .x$bestTune$k),
+    best_rf = map(rf_model, ~ .x$bestTune)
+  )
+
+
+# Predictions per-county
+data_fit_pred <- data_fit %>%
+  group_by(County) %>%
+  nest() %>%
+  left_join(county_models %>% select(County, rf_model, knn_model, best_k, best_rf), by = "County") %>%
+  mutate(
+    rf_pred = map2(rf_model, data, ~ predict(.x, newdata = .y)),
+    knn_pred = map2(knn_model, data, ~ predict(.x, newdata = .y)),
+    
+    data = pmap(list(data, rf_pred, knn_pred, best_k, best_rf),
+                ~ mutate(..1,
+                         rf_prediction = ..2,
+                         knn_prediction = ..3,
+                         best_k = ..4,
+                         best_rf = paste0("mtry=", ..5$mtry, ", nodesize=", ..5$nodesize,
+                                          ", maxnodes=", ..5$maxnodes)))
+  ) %>%
+  select(data) %>%
+  unnest(cols = c(data)) %>%
+  ungroup()
+
+```
+
+# Model prediction performance
+
+We used the mean Absolute percentage error (MAPE) and Spearman’s rank correlation (rho) to compare observed and predicted values.
+
+```{r}
+maape <- function(actual, predicted) {100*mean(atan(abs((actual - predicted) / actual)),na.rm = T)}
+
+# Create the metrics with the metrics by county
+col_names = c("Mod","County","MAPE","APC")
+r2_dat <- setNames(data.frame(matrix(ncol = length(col_names), nrow = 0)),col_names)
+
+for(j in 1:(length(models) +2)){
+  dat_pred = data_fit_pred
+  # Select the model and compute the prediction
+  if(j == (length(models) +1)){
+    y_pred = dat_pred$rf_prediction
+    }else{
+      if(j == (length(models) +2)){
+        y_pred = dat_pred$knn_prediction
+        }else{
+          model = models[[j]]
+          y_pred = predict(model,newdata=dat_pred, allow.new.levels=T,
+                           type = "response")
+        }
+      }
+  # Obtain the case rates
+  dat_pred$mean = as.vector(y_pred)
+  dat_pred$mean_10k = dat_pred$Test*k*dat_pred[["mean"]]/dat_pred$population
+  
+  # %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+  # Compute the metric in the testing set
+  data_ana = dat_pred %>%
+    #filter(Date < training_day)
+    filter(Date > training_day)
+  
+  # Split dataset by County
+  data_by_county <- split(data_ana, data_ana$County)
+
+  # Define formulas
+  metric_by_county<- lapply(data_by_county, function(df) {
+    # Observed and predicted cases
+    y_true <- df$Cases_10k
+    y_pred <- df$mean_10k
+    id0    <- y_true>0 # Remove 0's values
+
+    AE = abs(y_true-y_pred)                        # Absolute Error (AE)
+    MAPE = 100*mean(AE[id0]/y_true[id0],na.rm = T) # Mean Absolute Percentage Error (MAPE)
+    APC  = cor(y_pred, y_true,method = "spearman", use = "pairwise.complete.obs") #c("pearson", "kendall", "spearman")
+  c(MAPE,APC)#,Cor,R2)
+    
+  })
+  # Convert to matrix/data frame
+  res_matrix <- do.call(rbind, metric_by_county)
+  # Convert to data.frame and add county names as a column (optional)
+  res_df <- setNames(data.frame(Mod = paste0("M",j), County = rownames(res_matrix), res_matrix, row.names = NULL),col_names)
+  # Add county information
+  r2_dat = rbind(r2_dat, res_df)
+}
+```
+
+## Add the county population to the performance
+```{r}
+# County Population
+data_r2_all = data_fit %>% 
+  distinct(County,.keep_all = T) %>% select(County, population) 
+
+data_r2_all = data_r2_all %>%
+  left_join(r2_dat, by="County") %>%
+  mutate(Population = cut(population, breaks = 6))
+#Lags_county = data_fit %>% distinct(County,lag)
+```
+
+
+# Results
+
+## Table 1. Model prediction performance
+
+```{r}
+weighted_summary <- data_r2_all %>%
+  group_by(Mod) %>%
+  summarise(across(c(MAPE:APC), ~ round(mean(.x, na.rm = TRUE),3)) )
+
+# Read AIC BIC results to concatenate with MASE results
+out_per = merge(weighted_summary, model_comparison, by = "Mod",all.x=T) %>% 
+  select(Mod,AIC,BIC,MAPE,Spearman = APC)
+out_per$Mod = c("M1 = WW + County*","M2 = M1+ AR(1)", "M3 = M2 + WW$times$County*",
+                M4 = "Random Forest", M5 = "k-NN"  )
+print(out_per)
+# # Export to latex format
+# library(xtable) 
+# xtab = xtable(out_per,digits=c(1,0,0,0,3,3))
+# # Print without row names
+# print(xtab, include.rownames = FALSE)
+```
+
+We also calculated the percent differences in MAPE between models to highlight the influence of model components.
+
+```{r}
+# Model comparison tests
+re = function(metric,ii,jj,col=1) 100*(metric[ii,col]-metric[jj,col])/metric[ii,col]
+# M2 vs M1
+re(out_per,1,2,col="MAPE")
+re(out_per,2,4,col="MAPE")
+re(out_per,2,5,col="MAPE")
+```
+
+
+## Plot observed and predicted values
+
+```{r fig.height=10, fig.width=12, message=FALSE, warning=FALSE, paged.print=FALSE}
+mode_s = 2 # Select best model
+dat_pred = data_fit_pred
+# Predicted TRP
+dat_pred$mean = as.vector(predict(models[[mode_s]],newdata=dat_pred,allow.new.levels=T,type = "response"))#,se.fit = TRUE))
+# Predicted case rates (cases pero 10,000 population)
+dat_pred$mean_10k = dat_pred$Test*k*dat_pred[["mean"]]/dat_pred$population
+
+
+#data_test = dpe
+plot_pred = function(name,name1 = "TPR",data_test,p_cases=T, p_all=F){
+  breaks =  "1 months" # "15 days"
+  fontsize = 12
+  ncol = 4
+  width = 10 # fig size
+  size = 0.5 # point size
+  lwd = .5   # line width
+  nhk = 50;  #  
+  
+  
+  q_a <- 0.95
+  # Scale the totla test, to share axes
+  data_test <- data_test %>%
+    group_by(County) %>%
+    mutate(
+      factorTPR = quantile(Test_10k, na.rm = TRUE, q_a) / quantile(PR_av7, na.rm = TRUE, q_a),
+      factor10k = quantile(Test_10k, na.rm = TRUE, q_a) / quantile(Cases_10k_av7, na.rm = TRUE, q_a)
+    ) %>%
+    ungroup()
+
+  if(p_cases){
+    data_test[["y"]] =  data_test[["cases"]]
+    data_test[["y_av7"]] =  data_test[["positive_av7"]] 
+    data_test[["y_mean"]] =  data_test[["mean"]]*data_test[["Test"]]
+    data_test[["y_mean3"]] =  data_test[["mean"]]*data_test[["Test3"]]
+    data_test[["y_mean4"]] =  data_test[["mean"]]*data_test[["Test4"]]
+    data_test[["y_mean5"]] =  data_test[["mean"]]*data_test[["Test5"]]
+    
+    if(name1 == "Cases 10k"){
+      data_test[["y"]] =  data_test[["Cases_10k"]]
+      data_test[["y_av7"]] =  data_test[["Cases_10k_av7"]] 
+      data_test[["y_mean"]] = k*data_test[["mean"]]*data_test[["Test"]] / data_test[["population"]]
+      data_test[["y_mean3"]] =  k*data_test[["mean"]]*data_test[["Test3"]]/data_test[["population"]] 
+      data_test[["y_mean4"]] =  k*data_test[["mean"]]*data_test[["Test4"]]/data_test[["population"]] 
+      data_test[["y_mean5"]] =  k*data_test[["mean"]]*data_test[["Test5"]]/data_test[["population"]] 
+    }
+  }else{
+    data_test[["y"]] =  data_test[["pos_rate"]]
+    data_test[["y_av7"]] =  data_test[["PR_av7"]]
+    data_test[["y_mean"]] = data_test[["Test_10k"]]/data_test[["factorTPR"]]
+    }
+
+  p1 = ggplot(data_test,aes(x = as.Date(Date))) 
+  
+  if(p_cases){
+    p1 = p1 +
+    geom_bar(aes(y = y_mean,fill=Dataset), alpha=0.3, stat = "identity") #, fill = "lightblue"
+  }
+  
+  if(p_all){
+    breaks =  "1 months" # "15 days"
+    p1 = p1 +
+      geom_line(aes(y=y_av7), color="black",linewidth=lwd) +
+      geom_line(aes(y=y_mean3,color="Predicted under the 5th percentile of daily testing"),
+                linewidth=size)+
+      geom_line(aes(y=y_mean4, color="Predicted under the 50th percentile of daily testing"),
+                linewidth=size)+
+      geom_line(aes(y=y_mean5, color="Predicted under the 95th percentile of daily testing"),
+                linewidth=size)
+    } 
+  
+    if(p_cases){
+      p1 = p1 + geom_point(aes(y=y,color="Observed case rates"),size=.65)
+      if(name1 == "Cases") {
+        p1 = p1 +
+        scale_y_continuous(expan=c(0,0),n.breaks=5, name1)+
+        facet_wrap(. ~ County, ncol=ncol, scales = "free_y")
+      }else{
+        p1 = p1 +
+          scale_y_continuous(expan=c(0,0),n.breaks=5, name1, limits = c(0,1.56))+
+          facet_wrap(. ~ County, ncol=ncol)
+      }
+    }else{
+      p1 = p1 + geom_point(aes(y=y,color ="Observed TPR"),size=.65)
+      nhk <- 0.275
+      p1 = p1 +
+        geom_line(aes(y=y_av7), color="black",linewidth=lwd) +
+        geom_line(aes(y=mean,color="Predicted TPR"), linewidth=lwd)+
+        # geom_line(aes(y=rf_prediction, color="RF"), linewidth=lwd)+
+        # geom_line(aes(y=knn_prediction, color="k-NN"), linewidth=lwd)+
+        scale_y_continuous(expan=c(0,0),n.breaks=5, name1, limits = c(0,nhk))+
+        facet_wrap(. ~ County, ncol=ncol)
+    }
+  
+  p_2 = ggplot_details(p1,fontsize=fontsize) +
+    geom_vline(xintercept= as.numeric(as.Date(last_day_tpr)), linetype="dashed", color = "blue", lwd = 1) +
+    xlab("Sample Date") +
+    theme(legend.position="top",text = element_text(size=fontsize),
+          axis.text.x = element_text(size=fontsize,angle = 25, hjust = 1,vjust=1))+
+    scale_x_date(expan = expansion(mult = 0, add = 0),  breaks = breaks,
+                 labels = date_format("%b %d"))
+  
+  # Manual colors scale_colour_manual
+  p_21 = p_2 +
+    scale_color_manual(name = "", values = c("Predicted under the 95th percentile of daily testing" = "green", "Predicted under the 50th percentile of daily testing" = "orange", "Predicted under the 5th percentile of daily testing" = "red", "Observed case rates" = "black", "Observed TPR" = "black", "Predicted TPR" = "red")) +
+   scale_fill_manual(name = "", values = c("Training" = "lightblue2", "Testing" = "red1"))
+  if(p_cases) {
+   p_21 = p_21 + guides(
+    color = guide_legend(nrow = 2),
+    fill  = guide_legend(nrow = 2)
+  )
+  }
+  
+  ggsave(sprintf("figs/all_pred_%s.jpeg",name), plot=p_21,width=width, height=13)
+  
+}
+
+training_plot =  format(as.Date(last_day_tpr) - ndays_plot, "%Y-%m-%d")
+dpe = dat_pred %>%
+  filter(Date >= training_plot) 
+
+dpe$County <- reorder(dpe$County, -dpe$population)
+
+name_pred = sprintf("cases_Mod_%s", mode_s)
+name_pred_tpr = sprintf("tpr_Mod_%s", mode_s)
+name_pred10k = sprintf("cases10k_Mod_%s", mode_s)
+
+#plot_pred(name=name_pred,name1 = "Cases", dpe, p_cases=T,p_all=T)
+```
+
+## Figure 3. Predicted case rates are
+```{r}
+# Figure 3. Predicted case rates
+plot_pred(name=name_pred10k,name1 = "Cases 10k", dpe, p_cases=T,p_all=T) 
+# Figure A3. Predicted COVID-19 TPR.
+plot_pred(name=name_pred_tpr,name1 = "TPR",dpe,p_cases=F,p_all=F)
+```
+
+## Figure 4. Estimated R_t
+
+```{r warning=FALSE, include=FALSE}
+# Compute Rt from predicted cases 
+
+training_rt = format(as.Date(last_day_tpr) - ndays, "%Y-%m-%d")
+
+data_re = dat_pred %>% group_by(County) %>%
+  mutate(
+    Test = na.approx(total_tests, na.rm = FALSE),
+    pred = Test*mean,
+    pred1 = Test3*mean,
+    pred2 = Test4*mean,
+    pred3 = Test5*mean,
+    Cases = positive_tests
+    ) %>% ungroup()
+
+
+counties = unique(data_re$County)
+var_pred = c("Cases","pred","pred1","pred2","pred3")#,"ern")
+
+for(qi in 1:length(var_pred)){
+  var_sym <- sym(var_pred[qi])
+  # All counties
+  output = data.frame()
+  for(county in counties){
+    Covid19 = data_re %>% filter(County==county) 
+            
+    if(var_sym == "ern"){
+      # The scaling factor would then be proportional to the ratio of prevalence over concentration
+      out = rt_ern(data_all, county)
+      } else{
+        Covid19 = Covid19 %>% 
+          mutate(dates=as.Date(Date), I = !!var_sym) %>%
+          dplyr::select(dates,I)
+
+        out = rt_cori(Covid19)  
+        }
+    output = rbind(output,out)
+  }
+  if(qi == 1){
+    output_final = output
+  }else{
+    output_final = merge(output_final,output, by=c("Date","County"), suffix = c("", paste0("_",var_pred[qi])))
+  }
+}
+output_final = output_final %>% mutate(Dataset = ifelse(Date <= training_day, "Training","Testing"))
+
+names(data_all)
+```
+
+
+```{r}
+# Plot Rt estimations
+# Days to plot (88 days)
+training_plot =  format(as.Date(last_day_tpr) - 2.5*ndays, "%Y-%m-%d")
+output_plot = output_final %>% mutate(Date=as.Date(Date)) %>% 
+  filter(Date >= training_plot, Date <= last_day_tpr)
+
+# County with population
+data_pop = dat_pred %>% distinct(County,.keep_all = T) %>% select(County, population) 
+output_plot = output_plot %>% left_join(data_pop, by = "County")
+
+output_plot$County <- reorder(output_plot$County, -output_plot$ population)
+names(output_plot) <- make.names(names(output_plot))
+fontsize = 12
+size = .5
+
+p2 <- ggplot(output_plot, aes(x = as.Date(Date)))
+rt_cases = T
+
+# Adde uncertanty and mean values of Rt
+p2 <- p2 +
+  geom_ribbon(aes(ymin = Quantile.0.025.R., ymax = Quantile.0.975.R.), fill="purple", alpha = 0.35, linetype = 0) +
+  geom_ribbon(aes(ymin = Quantile.0.025.R._pred, ymax = Quantile.0.975.R._pred), fill="green", alpha = 0.3, linetype = 0) +
+  # Actual Rt
+  geom_line(aes(y = Rt, colour = "Observed Rt"), linewidth = size) +
+  # Predicted Rt
+  geom_line(aes(y = Rt_pred, colour = "Predicted Rt"), linewidth = size)
+
+p2 <- p2 +
+  #       geom_line(aes(y = mean, colour = "Rt with ern"), linewidth = size) +
+  # Facet by county
+  facet_wrap(~ County, ncol = 4) +#, scales = "free_y"
+  # Horizontal line at Rt = 1
+  geom_hline(yintercept = 1, color = "black") +#linetype = "dotted",, linewidth = 1 
+  # add vertical line at training_day
+  geom_vline(xintercept = as.Date(training_day), color= "black", linetype   = "dashed",linewidth = 0.6) +
+  # Y axis settings
+  scale_y_continuous(n.breaks = 4, name = expression(R[t]), limits = c(0.475,1.85))+
+  # X-axis formatting
+  scale_x_date(expand = expansion(mult = c(0.01, 0.01)), 
+               breaks = "15 days", 
+               labels = date_format("%b %d")) +
+  # Manual colors
+  scale_colour_manual(name = "", values = c("Observed Rt" = "purple","Rt with ern"="red", "Predicted Rt" = "darkgreen")) +#,"Predicted Rt M1" = "blue"
+  scale_fill_manual(name = "Dataset", values = c("Training" = "goldenrod", "Testing" = "goldenrod")) +
+
+  # Plot theme
+  theme_minimal(base_size = fontsize) +
+  theme(
+    legend.position = "top",
+    legend.title = element_blank(),
+    legend.text = element_text(size = fontsize-2),
+    axis.text.x = element_text(angle = 30, hjust = 1),
+    strip.text = element_text(size = fontsize, face = "bold"),
+    axis.title.x = element_text(size = fontsize),
+    axis.title.y = element_text(size = fontsize,angle = 0, vjust = 0.5),# Horizontal y-label
+    panel.grid.minor = element_blank()
+  ) +
+  labs(x = "Date", fill = "")
+
+ggsave("figs/rt.jpeg", plot = p2, width = 12, height = 10)
+
+```
+
+
+# Appendix A. Figures
+
+## Appendix A.4. Predicted Rt by Testing Level
+```{r}
+size = .8
+
+p2 <- ggplot(output_plot, aes(x = as.Date(Date))) +
+  # 95% Confidence Ribbon
+  geom_ribbon(aes(ymin = Quantile.0.025.R._pred1, ymax = Quantile.0.975.R._pred1),
+              fill="red", alpha = 0.2, linetype = 0) +
+  geom_ribbon(aes(ymin = Quantile.0.025.R._pred2, ymax = Quantile.0.975.R._pred2),
+              fill="orange", alpha = 0.4, linetype = 0) +
+  geom_ribbon(aes(ymin = Quantile.0.025.R._pred3, ymax = Quantile.0.975.R._pred3),
+              fill="green", alpha = 0.4, linetype = 0) +
+  # Predicted Rt
+  geom_line(aes(y = Rt_pred1, colour = "Predicted Rt 5"),linewidth = size) +
+  geom_line(aes(y = Rt_pred2, colour = "Predicted Rt 50"),linewidth = size,linetype = "dashed") +
+  geom_line(aes(y = Rt_pred3, colour = "Predicted Rt 95"),linewidth = size,linetype = "dotted") +
+  # Facet by county
+  facet_wrap(~ County, ncol = 4) +#, scales = "free_y"
+  # Y axis settings
+  scale_y_continuous(n.breaks = 4, name = expression(R[t]))+#, limits = c(0.48,1.8)
+  # X-axis formatting
+  scale_x_date(expand = expansion(mult = c(0.01, 0.01)), 
+               breaks = "15 days", 
+               labels = date_format("%b %d")) +
+ 
+  # Manual colors scale_colour_manual
+  scale_color_manual(name = "", values = c("Predicted Rt" = "purple","Predicted Rt 5"="red", "Predicted Rt 50" = "orange","Predicted Rt 95" = "darkgreen")) +
+  # Plot theme
+  theme_minimal(base_size = fontsize) +
+  theme(
+    legend.position = "top",
+    legend.title = element_blank(),
+    legend.text = element_text(size = fontsize-2),
+    axis.text.x = element_text(angle = 30, hjust = 1),
+    strip.text = element_text(size = fontsize, face = "bold"),
+    axis.title.x = element_text(size = fontsize),
+    axis.title.y = element_text(size = fontsize,angle = 0, vjust = 0.5),# Horizontal y-label
+    panel.grid.minor = element_blank()
+  ) +
+  labs(x = "Date", fill = "")
+
+p2
+
+ggsave("figs/rt_uq.jpeg", plot = p2, width = 12, height = 10)
+```
+
+## Figure A5: Temporal evolution of the AR(1) intercept parameter 
+ 
+```{r message=FALSE, warning=FALSE}
+# Summary
+suma = summary(models[[2]])
+# Extract fixed effects from conditional model
+cond_estimates <- coef(suma)$cond[, "Estimate"]
+
+beta0_time = ranef(model)$cond |> as.data.frame() %>% t()
+beta0_time = beta0_time |> as.data.frame() %>%
+  mutate(
+  Time =  as.numeric(str_replace(rownames(beta0_time), "group.times", ""))
+  ) %>%
+  pivot_longer(cols = -"Time", values_to = "Beta", names_to = "County")
+
+data_test <- data_training %>%
+  select(County, Date , Test_10k) %>%
+  mutate(Date = as.Date(Date))
+
+data_test = beta0_time %>%
+  mutate( Date = make_date(year = 2023, month = 1, day = 1) + days(Time - 1)) %>%
+  left_join(data_test, by = c("County","Date"))
+
+fontsize <- 12
+phi_plot = ggplot(data_test, aes(x = Date)) +
+  geom_line(aes(y = Beta+cond_estimates[1], color = County)) +
+  scale_x_date(
+    expand = expansion(mult = 0),
+    breaks = "1 month",
+    labels = date_format("%b %d %y")
+  ) +
+  theme_minimal(base_size = fontsize) +
+  
+  theme(
+    axis.line = element_line(color = "black"),           # add x and y axis lines
+   # panel.border = element_rect(color = "black", fill = NA, linewidth = 0.7), # add box
+    axis.text.x = element_text(size = fontsize , angle = 0, hjust = 0.5),
+    axis.text.y = element_text(size = fontsize),
+    axis.title.y = element_text(angle = 0, vjust = 0.5),  # Horizontal y-label
+    legend.title = element_text(size = fontsize),
+    legend.text = element_text(size = fontsize),
+    legend.position = "bottom",#"None",#"bottom",
+    legend.box = "horizontal",
+    legend.key.size = unit(0.15, "cm"),
+    legend.spacing.x = unit(0.3, "cm"),
+    plot.title = element_text(size = fontsize, face = "bold", hjust = 0.5)
+  ) +
+  theme(axis.line = element_line(color = "black"))+
+  #guides(color = guide_legend(nrow = 2)) +  # 2-column legend
+  labs(
+    x = "Date",
+    y = expression(delta),
+    color = "County"#,
+    #title = expression("Temporal evolution of "~ delta)
+  )
+
+phi_plot
+ggsave("figs/Fig_phi.jpeg", plot = phi_plot,width = 10, height = 7, dpi = 300)
+
+```
+
+ 
+## Appendix B. Overdispersion Modeling
+Table A1. Parameter estimates from the log-dispersion model of the Beta-Binomial regression
+
+```{r}
+library(xtable)
+library(broom.mixed)
+# Optional: Assign names for better tracking
+models_lab = c("M1 = WW + County*","M2 = M1+ AR(1)", "M3 = M2 + WW$times$County*" )
+col_names_beta = c("Model" ,"beta_0","beta_1","lambda","gamma")
+betas = setNames(data.frame(matrix(ncol = length(col_names_beta), nrow = 0)), col_names_beta)
+for(i in 1:length(models)){
+  model = models[[i]]
+  suma = summary(model)
+  # Extract coefficients from dispersion model
+  disp_estimates <- coef(suma)$disp[c("log_NPMMoV","weights"), "Estimate"]
+  # Extract fixed effects from conditional model
+  cond_estimates <- coef(suma)$cond[, "Estimate"]
+  # Combine and round
+  all_estimates <- c(models_lab[i], cond_estimates, disp_estimates)
+  names(all_estimates) = col_names_beta
+  # Add county information
+  betas = rbind(betas, all_estimates)
+  colnames(betas) = col_names_beta
+}
+# Ensure numeric columns are treated correctly
+betas[, -1] <- lapply(betas[, -1], as.numeric)
+
+# Create xtable with caption and label
+xtab_betas <- xtable(
+  betas, 
+  digits = c(0, 0, 2, 2, 2, 2),
+  caption = "Parameter estimates from the log-dispersion model in the Beta-binomial GLMM.",
+  label = "tab:dispersion"
+)
+
+# Print xtable without row names
+print(xtab_betas, include.rownames = FALSE)
+```
+
+
+## Appendix C. Spearman’s Correlation and Mean Absolute Percentage Error
+
+```{r}
+data_r2_all1 = data_r2_all %>% filter(Mod==paste0("M",2))
+plot_metric = function(data_r2_all1, y_lab,var){
+  fontsize = 12
+  library(ggrepel)  # for non-overlapping labels
+  var_sym <- sym(var)
+  
+  p_pop3 <- ggplot(data_r2_all1, aes(x = log10(population), y = !!var_sym)) +
+    geom_point(aes(), size = 2, alpha = 1) +  # Add color if meaningful
+    #geom_smooth(method = "lm", se = FALSE, linetype = "dashed", color = "gray30") +  # Optional trend line
+    geom_text_repel(aes(label = County), size = 3, max.overlaps = 12) +  # Better label management
+    scale_color_brewer(palette = "Dark2") +  # Optional, more visually appealing colors
+    labs(
+      x = expression(log[10]~"(County Population)"),
+      y = y_lab,
+      color = "Monitoring Status",
+      size = "Population Served"
+    ) +
+    theme_minimal(base_size = fontsize) +
+    theme(
+      legend.position = "top",
+      axis.text = element_text(size = fontsize),
+      axis.title = element_text(size = fontsize),
+      panel.grid.major = element_line(color = "gray90"),
+      panel.grid.minor = element_blank(),
+      axis.line = element_line(color = "black")
+    )
+
+  return(p_pop3)
+}
+#plot_metric(data_r2_all1 ,y_lab =expression(R^2), var= "R2")
+p_pop1 = plot_metric(data_r2_all1 ,y_lab ="MAPE", var= "MAPE")
+p_pop2 = plot_metric(data_r2_all1 ,y_lab ="Spearman’s Correlation", var= "APC")
+p_pop = p_pop1 + labs( x = NULL) + 
+  theme(
+    axis.text.x = element_blank(),       # Remove x-axis tick labels
+    axis.ticks.x = element_blank())      # Remove x-axis ticks
+# Removed x-axis label) 
+p_pop3 = grid.arrange(p_pop,p_pop2, ncol = 1)
+ggsave(sprintf("figs/residual.jpeg"), plot=p_pop3,width=9, height=8, dpi = 400)
+```
+
+
+
